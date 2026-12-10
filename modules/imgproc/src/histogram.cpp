@@ -54,6 +54,31 @@ namespace cv
 
 static const size_t OUT_OF_RANGE = (size_t)1 << (sizeof(size_t)*8 - 2);
 
+// For the uniform binning of the 8-bit histogram functions: returns k >= 0 when the bin index of every value
+// v in [0, 256) is exactly (v >> k), i.e. when the scale factor is 2^-k, the shift is zero, the whole value
+// range belongs to the histogram and the clamping to [0, size-1] has no effect. Returns -1 otherwise.
+static int
+histBinShift_8u( const Mat& hist, int i, const double* uniranges, const float* ranges )
+{
+    if( !uniranges )
+        return -1;
+    double a = uniranges[i*2], b = uniranges[i*2+1];
+    if( b != 0 )
+        return -1;
+    int k;
+    for( k = 0; k < 8; k++ )
+    {
+        if( a == 1./(1 << k) )
+            break;
+    }
+    if( k == 8 || (255 >> k) >= hist.size[i] )
+        return -1;
+    double v_lo = ranges ? ranges[0] : 0, v_hi = ranges ? ranges[1] : 256;
+    if( v_lo > 0 || v_hi < 256 )
+        return -1;
+    return k;
+}
+
 static void
 calcHistLookupTables_8u( const Mat& hist, const SparseMat& shist,
                          int dims, const float** ranges, const double* uniranges,
@@ -76,9 +101,11 @@ calcHistLookupTables_8u( const Mat& hist, const SparseMat& shist,
             double v_lo = ranges ? ranges[i][0] : 0;
             double v_hi = ranges ? ranges[i][1] : 256;
 
+            int shift = histBinShift_8u( hist, i, uniranges, ranges ? ranges[i] : 0 );
+
             for( j = low; j < high; j++ )
             {
-                int idx = cvFloor(j*a + b);
+                int idx = shift >= 0 ? (j >> shift) : cvFloor(j*a + b);
                 size_t written_idx = OUT_OF_RANGE;
                 if (j >= v_lo && j < v_hi)
                 {
@@ -570,6 +597,211 @@ calcHist_( std::vector<uchar*>& _ptrs, const std::vector<int>& _deltas,
 }
 
 
+// Counters of the 8-bit histogram, filled one image row at a time (calcHist_8u, dims == 1): N interleaved
+// copies of the 256 counters, so that pixels which are close to each other and have the same value
+// (constant areas of the image) update different copies and do not stall on store-to-load forwarding.
+// The mask, if any, selects the pixels to count.
+struct HistPlain_8u
+{
+    enum { COPIES = 1 };
+    int CV_DECL_ALIGNED(64) h[COPIES][256];
+
+    void init() { memset(h, 0, sizeof(h)); }
+
+    void row( const uchar* p, int len, const uchar* mask )
+    {
+        int x = 0;
+        if( !mask )
+        {
+            for( ; x <= len - 4; x += 4 )
+            {
+                int t0 = p[x], t1 = p[x+1];
+                h[0][t0]++; h[0][t1]++;
+                t0 = p[x+2]; t1 = p[x+3];
+                h[0][t0]++; h[0][t1]++;
+            }
+        }
+        for( ; x < len; x++ )
+            if( !mask || mask[x] )
+                h[0][p[x]]++;
+    }
+};
+
+#if (CV_SIMD || CV_SIMD_SCALABLE)
+// The same counters with 16-byte SIMD registers: a block of 16 equal pixels is counted with a single
+// update. The SIMD test for such blocks is only made while they are found (a cheap scalar probe every 64
+// blocks resumes it), so images without constant areas do not pay for it. Blocks of the mask that select
+// no pixel are skipped.
+template<int N> struct HistCounters_8u
+{
+    enum { VLEN = 16, COPIES = N };
+    enum { NONE = 0, ALL = 1, SOME = 2 };
+    int CV_DECL_ALIGNED(64) h[N][256];
+    int checks, untilProbe;
+
+    void init()
+    {
+        for( int i = 0; i < N; i++ )
+            memset(h[i], 0, sizeof(h[i]));
+        checks = 16;
+        untilProbe = 0;
+    }
+
+    // which pixels of the mask block are selected
+    static int maskClass( const uchar* mask )
+    {
+        if( !mask )
+            return ALL;
+        v_uint8 m = vx_load(mask), zero = vx_setall_u8(0);
+        if( v_check_all(v_eq(m, zero)) )
+            return NONE;
+        return v_check_all(v_ne(m, zero)) ? ALL : SOME;
+    }
+
+    static bool isConstant( const v_uint8& v, uchar value )
+    {
+        return v_check_all(v_eq(v, vx_setall_u8(value))) != 0;
+    }
+
+    // 16 pixels at p
+    void count( const uchar* p, const uchar* mask )
+    {
+        for( int k = 0; k < VLEN; k++ )
+            if( !mask || mask[k] )
+                h[k % N][p[k]]++;
+    }
+
+    // adds the copies 1..N-1 to the first one
+    void finish()
+    {
+        for( int i = 0; i < 256; i++ )
+            for( int k = 1; k < N; k++ )
+                h[0][i] += h[k][i];
+    }
+
+    // counts the len pixels at p (stride 1)
+    void row( const uchar* p, int len, const uchar* mask )
+    {
+        int j = 0;
+        while( j + VLEN <= len )
+        {
+            // up to 16 consecutive blocks are tested with SIMD; every constant block found extends the run
+            for( ; j + VLEN <= len && checks > 0; j += VLEN, checks-- )
+            {
+                int m = maskClass(mask ? mask + j : 0);
+                if( m == NONE )
+                    continue;
+                v_uint8 v = vx_load(p + j);
+                if( m == ALL && isConstant(v, p[j]) )
+                {
+                    h[0][p[j]] += VLEN;
+                    checks = 17;
+                    continue;
+                }
+                count(p + j, mask ? mask + j : 0);
+            }
+            // then the blocks are counted without the test
+            for( ; j + VLEN <= len && untilProbe > 0; j += VLEN, untilProbe-- )
+            {
+                if( maskClass(mask ? mask + j : 0) == NONE )
+                    continue;
+                count(p + j, mask ? mask + j : 0);
+            }
+            if( j + VLEN > len )
+                break;
+            // every 64 blocks a cheap scalar probe decides whether the SIMD test is worth making again
+            untilProbe = 63;
+            bool counted = false;
+            int m = maskClass(mask ? mask + j : 0);
+            if( m == ALL && p[j] == p[j + VLEN - 1] && isConstant(vx_load(p + j), p[j]) )
+            {
+                h[0][p[j]] += VLEN;
+                checks = 16;
+                counted = true;
+            }
+            if( !counted && m != NONE )
+                count(p + j, mask ? mask + j : 0);
+            j += VLEN;
+        }
+        for( ; j < len; j++ )
+            if( !mask || mask[j] )
+                h[j % N][p[j]]++;
+    }
+};
+#endif
+
+// Counts all the rows of a single-channel 8-bit image into the counters c.
+// d0: stride between two pixels, step0: number of elements between the end of a row and the start of the next.
+template<class C> static void
+calcHistRows_1d_8u( const uchar* p0, int d0, int step0, const uchar* mask, int mstep,
+                    Size imsize, C& c )
+{
+    for( ; imsize.height--; mask += mask ? mstep : 0 )
+    {
+        int width = imsize.width, x = 0;
+        if( d0 == 1 )
+        {
+            c.row(p0, width, mask);
+        }
+        else
+        {
+            const uchar* q = p0;
+            for( ; x + 8 <= width; x += 8 )
+                for( int k = 0; k < 8; k++, q += d0 )
+                    if( !mask || mask[x + k] )
+                        c.h[k % C::COPIES][q[0]]++;
+            for( ; x < width; x++, q += d0 )
+                if( !mask || mask[x] )
+                    c.h[x % C::COPIES][q[0]]++;
+        }
+        p0 += (size_t)width * d0 + step0;
+    }
+}
+
+// Two- and three-dimensional histograms of calcHist_8u for the common case that every dimension has
+// 2^M bins which cover the whole value range: the bin index of a pixel is then computed with shifts
+// by compile-time amounts instead of the lookup table.
+template<int DIMS, int M> static inline size_t histBinIndex_8u( const uchar* p0, const uchar* p1, const uchar* p2 )
+{
+    enum { S = 8 - M };
+    if( DIMS == 3 )
+        return ((((size_t)(*p0 >> S) << M) + (size_t)(*p1 >> S)) << M) + (size_t)(*p2 >> S);
+    return ((size_t)(*p0 >> S) << M) + (size_t)(*p1 >> S);
+}
+
+template<int DIMS, int M> static void
+calcHist_8u_nd( uchar** ptrs, const uchar* mask, int mstep, Size imsize, const int* deltas, uchar* H )
+{
+    const uchar* p0 = ptrs[0];
+    const uchar* p1 = ptrs[1];
+    const uchar* p2 = DIMS == 3 ? ptrs[2] : 0;
+    const int d0 = deltas[0], step0 = deltas[1], d1 = deltas[2], step1 = deltas[3];
+    const int d2 = DIMS == 3 ? deltas[4] : 0, step2 = DIMS == 3 ? deltas[5] : 0;
+
+    for( ; imsize.height--; p0 += step0, p1 += step1, p2 += step2, mask += mask ? mstep : 0 )
+    {
+        int x;
+        if( !mask )
+            for( x = 0; x < imsize.width; x++, p0 += d0, p1 += d1, p2 += d2 )
+                ++*(int*)(H + histBinIndex_8u<DIMS, M>(p0, p1, p2) * sizeof(int));
+        else
+            for( x = 0; x < imsize.width; x++, p0 += d0, p1 += d1, p2 += d2 )
+                if( mask[x] )
+                    ++*(int*)(H + histBinIndex_8u<DIMS, M>(p0, p1, p2) * sizeof(int));
+    }
+}
+
+#define CV_HIST_ND_DISPATCH(D) \
+    case 0: calcHist_8u_nd<D, 0>(ptrs, mask, mstep, imsize, deltas, H); break; \
+    case 1: calcHist_8u_nd<D, 1>(ptrs, mask, mstep, imsize, deltas, H); break; \
+    case 2: calcHist_8u_nd<D, 2>(ptrs, mask, mstep, imsize, deltas, H); break; \
+    case 3: calcHist_8u_nd<D, 3>(ptrs, mask, mstep, imsize, deltas, H); break; \
+    case 4: calcHist_8u_nd<D, 4>(ptrs, mask, mstep, imsize, deltas, H); break; \
+    case 5: calcHist_8u_nd<D, 5>(ptrs, mask, mstep, imsize, deltas, H); break; \
+    case 6: calcHist_8u_nd<D, 6>(ptrs, mask, mstep, imsize, deltas, H); break; \
+    case 7: calcHist_8u_nd<D, 7>(ptrs, mask, mstep, imsize, deltas, H); break; \
+    default: calcHist_8u_nd<D, 8>(ptrs, mask, mstep, imsize, deltas, H); break;
+
 static void
 calcHist_8u( std::vector<uchar*>& _ptrs, const std::vector<int>& _deltas,
              Size imsize, Mat& hist, int dims, const float** _ranges,
@@ -581,57 +813,94 @@ calcHist_8u( std::vector<uchar*>& _ptrs, const std::vector<int>& _deltas,
     int x;
     const uchar* mask = _ptrs[dims];
     int mstep = _deltas[dims*2 + 1];
-    std::vector<size_t> _tab;
 
-    calcHistLookupTables_8u( hist, SparseMat(), dims, _ranges, _uniranges, uniform, false, _tab );
-    const size_t* tab = &_tab[0];
+    // For a one-dimensional histogram the bin index of the value v is (v >> shift0) when shift0 >= 0;
+    // two- and three-dimensional histograms with 2^m bins of the same size in every dimension and a
+    // contiguous histogram use compile-time shifts. The lookup table is only built when neither applies.
+    const int shift0 = dims == 1 ? histBinShift_8u( hist, 0, _uniranges, _ranges ? _ranges[0] : 0 ) : -1;
+    int m = -1;
+    if( (dims == 2 || dims == 3) && hist.isContinuous() )
+    {
+        m = 0;
+        for( int i = 0; i < dims; i++ )
+        {
+            int sh = histBinShift_8u( hist, i, _uniranges, _ranges ? _ranges[i] : 0 );
+            if( sh < 0 || hist.size[i] != (256 >> sh) || (i > 0 && sh != 8 - m) )
+            {
+                m = -1;
+                break;
+            }
+            m = 8 - sh;
+        }
+    }
+    std::vector<size_t> _tab;
+    const size_t* tab = 0;
+    if( shift0 < 0 && m < 0 )
+    {
+        calcHistLookupTables_8u( hist, SparseMat(), dims, _ranges, _uniranges, uniform, false, _tab );
+        tab = &_tab[0];
+    }
 
     if( dims == 1 )
     {
-        int d0 = deltas[0], step0 = deltas[1];
-        int matH[256] = { 0, };
+        const int d0 = deltas[0], step0 = deltas[1];
         const uchar* p0 = (const uchar*)ptrs[0];
-
-        for( ; imsize.height--; p0 += step0, mask += mstep )
+        const size_t total = (size_t)imsize.width * imsize.height;
+        // adds the 256 counters (one per pixel value) to the histogram bins
+        auto mapHist = [&](const int* matH)
         {
-            if( !mask )
+            for( int i = 0; i < 256; i++ )
             {
-                if( d0 == 1 )
-                {
-                    for( x = 0; x <= imsize.width - 4; x += 4 )
-                    {
-                        int t0 = p0[x], t1 = p0[x+1];
-                        matH[t0]++; matH[t1]++;
-                        t0 = p0[x+2]; t1 = p0[x+3];
-                        matH[t0]++; matH[t1]++;
-                    }
-                    p0 += x;
-                }
-                else
-                    for( x = 0; x <= imsize.width - 4; x += 4 )
-                    {
-                        int t0 = p0[0], t1 = p0[d0];
-                        matH[t0]++; matH[t1]++;
-                        p0 += d0*2;
-                        t0 = p0[0]; t1 = p0[d0];
-                        matH[t0]++; matH[t1]++;
-                        p0 += d0*2;
-                    }
+                size_t hidx = shift0 >= 0 ? (size_t)(i >> shift0) * hist.step[0] : tab[i];
+                if( hidx < OUT_OF_RANGE )
+                    *(int*)(H + hidx) += matH[i];
+            }
+        };
 
-                for( ; x < imsize.width; x++, p0 += d0 )
-                    matH[*p0]++;
+#if (CV_SIMD || CV_SIMD_SCALABLE)
+        if( VTraits<v_uint8>::vlanes() == 16 )
+        {
+            if( total >= 65536 )
+            {
+                // enough pixels to amortize the initialisation and the merging of the 8 copies
+                HistCounters_8u<8> c;
+                c.init();
+                calcHistRows_1d_8u( p0, d0, step0, mask, mstep, imsize, c );
+                c.finish();
+                mapHist(c.h[0]);
             }
             else
-                for( x = 0; x < imsize.width; x++, p0 += d0 )
-                    if( mask[x] )
-                        matH[*p0]++;
+            {
+                HistCounters_8u<1> c;
+                c.init();
+                calcHistRows_1d_8u( p0, d0, step0, mask, mstep, imsize, c );
+                mapHist(c.h[0]);
+            }
+            return;
         }
-
-        for(int i = 0; i < 256; i++ )
+#endif
         {
-            size_t hidx = tab[i];
-            if( hidx < OUT_OF_RANGE )
-                *(int*)(H + hidx) += matH[i];
+            HistPlain_8u c;
+            c.init();
+            calcHistRows_1d_8u( p0, d0, step0, mask, mstep, imsize, c );
+            mapHist(c.h[0]);
+        }
+    }
+    else if( m >= 0 )
+    {
+        if( dims == 2 )
+        {
+            switch( m )
+            {
+            CV_HIST_ND_DISPATCH(2)
+            }
+        }
+        else
+        {
+            switch( m )
+            {
+            CV_HIST_ND_DISPATCH(3)
+            }
         }
     }
     else if( dims == 2 )
@@ -737,6 +1006,8 @@ calcHist_8u( std::vector<uchar*>& _ptrs, const std::vector<int>& _deltas,
         }
     }
 }
+
+#undef CV_HIST_ND_DISPATCH
 
 #ifdef HAVE_IPP
 
