@@ -4,6 +4,10 @@
 
 #include "precomp.hpp"
 
+#if defined(__ARM_FEATURE_SVE)
+#include <arm_sve.h>
+#endif
+
 namespace cv {
 
 typedef void (*MinMaxIdxFunc)(const uchar* data, const uchar* mask,
@@ -355,7 +359,125 @@ static void funcname(const T* src, const uchar* mask, WT* _minVal, WT* _maxVal, 
     minMaxIdx_(src, mask, _minVal, _maxVal, _minIdx, _maxIdx, len, startIdx); \
 }
 
+#if defined(__ARM_FEATURE_SVE)
+// SVE implementation for u8. Unlike the generic algorithm above it does not maintain the index of the
+// running extremum in every lane; it only compares each vector against the current extremum values and
+// locates the first occurrence when a new extremum is found (which happens rarely). The test
+// "some lane is outside [minVal, maxVal]" needs a single compare per vector:
+// (data - minVal) mod 256 > maxVal - minVal holds exactly for data < minVal or data > maxVal.
+static void minMaxIdx8u(const uchar* src, const uchar* mask, int* _minVal, int* _maxVal,
+                       size_t* _minIdx, size_t* _maxIdx, int len, size_t startIdx)
+{
+    uchar minVal = (uchar)*_minVal, maxVal = (uchar)*_maxVal;
+    size_t minIdx = *_minIdx, maxIdx = *_maxIdx;
+    int i = 0;
+    /* initialize minVal/maxVal/minIdx/maxIdx to the proper values in the beginning */
+    if (minIdx == 0)
+    {
+        if (mask)
+        {
+            i = minMaxInit(mask, len);
+            if (i < 0)
+                return;
+        }
+        minVal = maxVal = src[i];
+        minIdx = maxIdx = startIdx + i;
+        i++;
+    }
+
+    const uint32_t VL = svcntb();
+    const svbool_t pg_all = svptrue_b8();
+    const svuint8_t v_zero = svdup_n_u8(0);
+    svuint8_t v_min = svdup_n_u8(minVal);
+    svuint8_t v_range = svdup_n_u8((uchar)(maxVal - minVal));
+
+    // the pixels of the vector at src + base that are taken into account (all of them without a mask)
+    auto selected = [&](const svbool_t& pg, int base) -> svbool_t
+    {
+        return mask ? svcmpne_u8(pg, svld1_u8(pg, mask + base), v_zero) : pg;
+    };
+    // true when a selected pixel of the vector is outside of [minVal, maxVal]
+    auto outside = [&](const svbool_t& valid, const svuint8_t& data, svbool_t pg) -> bool
+    {
+        return svptest_any(pg, svcmpgt_u8(valid, svsub_u8_z(pg, data, v_min), v_range));
+    };
+    // updates the extrema and their indices when one of them occurs in the vector data (which holds
+    // the pixels at src + base); the first occurrence, in index order, wins
+    auto update = [&](const svbool_t& pg, const svuint8_t& data, svbool_t valid, int base)
+    {
+        svbool_t lt = svcmplt_u8(valid, data, v_min);
+        if (svptest_any(pg, lt))
+        {
+            uchar newmin = svminv_u8(valid, data);
+            svbool_t eq = svcmpeq_u8(valid, data, svdup_n_u8(newmin));
+            minIdx = startIdx + base + svcntp_b8(pg_all, svbrkb_b_z(pg_all, eq));
+            minVal = newmin;
+            v_min = svdup_n_u8(newmin);
+        }
+        svbool_t gt = svcmpgt_u8(valid, data, svdup_n_u8(maxVal));
+        if (svptest_any(pg, gt))
+        {
+            uchar newmax = svmaxv_u8(valid, data);
+            svbool_t eq = svcmpeq_u8(valid, data, svdup_n_u8(newmax));
+            maxIdx = startIdx + base + svcntp_b8(pg_all, svbrkb_b_z(pg_all, eq));
+            maxVal = newmax;
+        }
+        v_range = svdup_n_u8((uchar)(maxVal - minVal));
+    };
+
+    // the main loop handles four vectors per iteration and tests the four vectors together
+    auto process = [&](auto hasMask)
+    {
+        constexpr bool HAS_MASK = decltype(hasMask)::value;
+        auto test = [&](int base, const svuint8_t& data) -> svbool_t
+        {
+            svbool_t valid = pg_all;
+            if (HAS_MASK)
+                valid = svcmpne_u8(pg_all, svld1_u8(pg_all, mask + base), v_zero);
+            return svcmpgt_u8(valid, svsub_u8_x(pg_all, data, v_min), v_range);
+        };
+        for (; i + 4 * (int)VL <= len; i += 4 * VL)
+        {
+            svuint8_t d0 = svld1_u8(pg_all, src + i);
+            svuint8_t d1 = svld1_u8(pg_all, src + i + VL);
+            svuint8_t d2 = svld1_u8(pg_all, src + i + 2 * VL);
+            svuint8_t d3 = svld1_u8(pg_all, src + i + 3 * VL);
+            svbool_t any = test(i, d0);
+            any = svorr_b_z(pg_all, any, test(i + VL, d1));
+            any = svorr_b_z(pg_all, any, test(i + 2 * VL, d2));
+            any = svorr_b_z(pg_all, any, test(i + 3 * VL, d3));
+            if (svptest_any(pg_all, any))
+            {
+                update(pg_all, d0, selected(pg_all, i), i);
+                update(pg_all, d1, selected(pg_all, i + VL), i + VL);
+                update(pg_all, d2, selected(pg_all, i + 2 * VL), i + 2 * VL);
+                update(pg_all, d3, selected(pg_all, i + 3 * VL), i + 3 * VL);
+            }
+        }
+    };
+    if (mask)
+        process(std::true_type());
+    else
+        process(std::false_type());
+
+    /* the remaining pixels; the load of the last, possibly partial, vector is predicated */
+    for (; i < len; i += VL)
+    {
+        svbool_t pg = svwhilelt_b8_u32((uint32_t)i, (uint32_t)len);
+        svuint8_t data = svld1_u8(pg, src + i);
+        svbool_t valid = selected(pg, i);
+        if (outside(valid, data, pg))
+            update(pg, data, valid, i);
+    }
+
+    *_minVal = minVal;
+    *_maxVal = maxVal;
+    *_minIdx = minIdx;
+    *_maxIdx = maxIdx;
+}
+#else
 DEFINE_MINMAXIDX_SMALLINT_FUNC(minMaxIdx8u, u8, u8, uchar, uchar, v_uint8, v_uint8, int, 256, vx_load)
+#endif
 DEFINE_MINMAXIDX_SMALLINT_FUNC(minMaxIdx8s, s8, u8, schar, uchar, v_int8, v_uint8, int, 256, vx_load)
 DEFINE_MINMAXIDX_SMALLINT_FUNC(minMaxIdx16u, u16, u16, ushort, ushort, v_uint16, v_uint16, int, 65536, vx_load_expand)
 DEFINE_MINMAXIDX_SMALLINT_FUNC(minMaxIdx16s, s16, u16, short, ushort, v_int16, v_uint16, int, 65536, vx_load_expand)
