@@ -54,6 +54,7 @@
 #include "opencv2/core/hal/intrin.hpp"
 #include "opencv2/core/softfloat.hpp"
 #include "imgwarp.hpp"
+#include "warp_affine.simd_declarations.hpp"
 
 using namespace cv;
 
@@ -2601,6 +2602,19 @@ void warpAffine(int src_type,
         adelta[x] = saturate_cast<int>(M[0]*x*AB_SCALE);
         bdelta[x] = saturate_cast<int>(M[3]*x*AB_SCALE);
     }
+
+#if defined(CV_CPU_DISPATCH_COMPILE_SVE) && CV_TRY_SVE
+    // Dispatch once before creating worker tasks. The SVE gather addresses
+    // use unsigned byte offsets and require a complete 2x2 neighbourhood.
+    if ((interpolation == INTER_LINEAR || interpolation == INTER_NEAREST) &&
+        src.depth() == CV_8U && src.channels() <= 4 &&
+        (borderType == BORDER_CONSTANT || borderType == BORDER_REPLICATE) &&
+        src.cols >= 2 && src.rows >= 2 && src.cols < SHRT_MAX && src.rows < SHRT_MAX &&
+        src.step <= UINT_MAX / (unsigned)src.rows && dst.cols >= 64)
+    {
+        CV_CPU_CALL_SVE_(warpAffine8u, (src, dst, adelta, bdelta, M, interpolation, borderType, borderValue));
+    }
+#endif
 
     Range range(0, dst.rows);
     WarpAffineInvoker invoker(src, dst, interpolation, borderType,
