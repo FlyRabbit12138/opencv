@@ -55,6 +55,7 @@
 #include "opencv2/core/softfloat.hpp"
 #include "imgwarp.hpp"
 #include "warp_affine.simd_declarations.hpp"
+#include "warp_perspective.simd_declarations.hpp"
 
 using namespace cv;
 
@@ -3214,6 +3215,37 @@ void warpPerspective(int src_type,
     CALL_HAL(warpPerspective, cv_hal_warpPerspective, src_type, src_data, src_step, src_width, src_height, dst_data, dst_step, dst_width, dst_height, M, interpolation, borderType, borderValue);
     Mat src(Size(src_width, src_height), src_type, const_cast<uchar*>(src_data), src_step);
     Mat dst(Size(dst_width, dst_height), src_type, dst_data, dst_step);
+
+#if defined(CV_CPU_DISPATCH_COMPILE_SVE) && CV_TRY_SVE
+    // A 64-column block matches WarpPerspectiveInvoker for heights >= 16.
+    // Multi-threaded nearest-neighbour was slower on large projective
+    // warps. Retain the original path there and for oversized offsets.
+    if ((interpolation == INTER_LINEAR ||
+         (interpolation == INTER_NEAREST && getNumThreads() == 1)) &&
+        src.depth() == CV_8U && src.channels() <= 4 &&
+        (borderType == BORDER_CONSTANT || borderType == BORDER_REPLICATE) &&
+        src.cols >= 2 && src.rows >= 2 && src.cols < SHRT_MAX && src.rows < SHRT_MAX &&
+        src.step <= UINT_MAX / (unsigned)src.rows && dst.cols >= 64 && dst.rows >= 16)
+    {
+        // A reciprocal overflow can produce 0 * infinity. The original
+        // scalar tail and SIMD body clamp NaNs differently. Keep extreme
+        // matrices on that path; all projection arithmetic remains double.
+        bool safe = true;
+        for (int i = 0; i < 9; ++i)
+        {
+            const double a = std::abs(M[i]);
+            if (!(a == 0 || (a >= FLT_MIN && a <= FLT_MAX)))
+            {
+                safe = false;
+                break;
+            }
+        }
+        if (safe)
+        {
+            CV_CPU_CALL_SVE_(warpPerspective8u, (src, dst, M, interpolation, borderType, borderValue));
+        }
+    }
+#endif
 
     Range range(0, dst.rows);
     WarpPerspectiveInvoker invoker(src, dst, M, interpolation, borderType, Scalar(borderValue[0], borderValue[1], borderValue[2], borderValue[3]));
