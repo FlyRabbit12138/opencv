@@ -79,6 +79,10 @@
 #  endif
 #  define CV_FP16 1
 #endif
+#ifdef CV_CPU_COMPILE_SVE
+#  include <arm_sve.h>
+#  define CV_SVE 1
+#endif
 #ifdef CV_CPU_COMPILE_NEON_DOTPROD
 #  include <arm_neon.h>
 #  define CV_NEON_DOT 1
@@ -358,6 +362,9 @@ struct VZeroUpperGuard {
 #  define CV_AVX512_ICL 0
 #endif
 
+#ifndef CV_SVE
+#  define CV_SVE 0
+#endif
 #ifndef CV_NEON
 #  define CV_NEON 0
 #endif

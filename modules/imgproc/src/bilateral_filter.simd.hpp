@@ -45,16 +45,6 @@
 
 #include "opencv2/core/hal/intrin.hpp"
 
-#if defined(__AARCH64EL__) && defined(__linux__) && defined(__GLIBC__) && defined(__GNUC__) && \
-    !defined(__clang__) && __GNUC__ >= 12 && CV_NEON && defined(CV_SIMD_WIDTH) && CV_SIMD_WIDTH == 16 && !defined(CV_CPU_OPTIMIZATION_DECLARATIONS_ONLY)
-#include <sys/auxv.h>
-#include <asm/hwcap.h>
-#if defined(HWCAP_SVE)
-#include <arm_sve.h>
-#define CV_BILATERAL_SVE 1
-#endif
-#endif
-
 /****************************************************************************************\
                                    Bilateral Filtering
 \****************************************************************************************/
@@ -72,9 +62,8 @@ void bilateralFilterInvoker_32f(
 #ifndef CV_CPU_OPTIMIZATION_DECLARATIONS_ONLY
 
 namespace {
-#ifdef CV_BILATERAL_SVE
+#if CV_SVE
 // UDOT with byte weights [1,1,1,0] computes the BGR L1 distance (0..765).
-__attribute__((target("+sve"), always_inline))
 static inline void accumulateBilateral(svuint8_t p, svuint8_t ref,
         const float* color, svfloat32_t spatial,
         svfloat32_t& sb, svfloat32_t& sg, svfloat32_t& sr, svfloat32_t& sw)
@@ -93,7 +82,6 @@ static inline void accumulateBilateral(svuint8_t p, svuint8_t ref,
     sr = svmla_f32_x(all, sr, svcvt_f32_u32_x(all, r), w);
 }
 
-__attribute__((target("+sve"), always_inline))
 static inline svuint32_t normalizeBilateral(svfloat32_t sum, svfloat32_t inv)
 {
     const svbool_t all = svptrue_b32();
@@ -101,7 +89,6 @@ static inline svuint32_t normalizeBilateral(svfloat32_t sum, svfloat32_t inv)
     return svmin_n_u32_x(all, svcvt_u32_f32_x(all, rounded), 255);
 }
 
-__attribute__((target("+sve"), always_inline))
 static inline svuint8_t packBilateral(svuint32_t a, svuint32_t b, svuint32_t c, svuint32_t d)
 {
     const svuint16_t lo = svuzp1_u16(svreinterpret_u16_u32(a), svreinterpret_u16_u32(b));
@@ -109,7 +96,6 @@ static inline svuint8_t packBilateral(svuint32_t a, svuint32_t b, svuint32_t c, 
     return svuzp1_u8(svreinterpret_u8_u16(lo), svreinterpret_u8_u16(hi));
 }
 
-__attribute__((target("+sve")))
 static int bilateralRow8uC3SVE(const uchar* src, uchar* dst, int width, int maxk,
         const int* offsets, const float* space, const float* color)
 {
@@ -158,7 +144,6 @@ static int bilateralRow8uC3SVE(const uchar* src, uchar* dst, int width, int maxk
     }
     return (int)j;
 }
-
 #endif
 
 class BilateralFilter_8u_Invoker :
@@ -177,18 +162,13 @@ public:
         CV_INSTRUMENT_REGION();
 
         int i, j, cn = dest->channels(), k;
-#ifdef CV_BILATERAL_SVE
-        static const bool haveSVE = (getauxval(AT_HWCAP) & HWCAP_SVE) != 0;
-        const bool useSVE = cn == 3 && haveSVE && cv::useOptimized();
-#endif
-
         for( i = range.start; i < range.end; i++ )
         {
             const uchar* sptr = temp->ptr(i+radius) + radius*cn;
             uchar* dptr = dest->ptr(i);
             Size size = dest->size();
-#ifdef CV_BILATERAL_SVE
-            if (useSVE)
+#if CV_SVE
+            if (cn == 3)
             {
                 // A full SVE block is a multiple of 16 pixels. Keep the NEON
                 // remainder, including its different scalar reduction order.
@@ -675,10 +655,6 @@ void bilateralFilterInvoker_8u(
 
 
 namespace {
-
-#ifdef CV_BILATERAL_SVE
-#undef CV_BILATERAL_SVE
-#endif
 
 class BilateralFilter_32f_Invoker :
     public ParallelLoopBody
