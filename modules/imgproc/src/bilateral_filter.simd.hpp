@@ -45,6 +45,16 @@
 
 #include "opencv2/core/hal/intrin.hpp"
 
+#if defined(__AARCH64EL__) && defined(__linux__) && defined(__GLIBC__) && defined(__GNUC__) && \
+    !defined(__clang__) && __GNUC__ >= 12 && CV_NEON && defined(CV_SIMD_WIDTH) && CV_SIMD_WIDTH == 16 && !defined(CV_CPU_OPTIMIZATION_DECLARATIONS_ONLY)
+#include <sys/auxv.h>
+#include <asm/hwcap.h>
+#if defined(HWCAP_SVE)
+#include <arm_sve.h>
+#define CV_BILATERAL_SVE 1
+#endif
+#endif
+
 /****************************************************************************************\
                                    Bilateral Filtering
 \****************************************************************************************/
@@ -62,6 +72,95 @@ void bilateralFilterInvoker_32f(
 #ifndef CV_CPU_OPTIMIZATION_DECLARATIONS_ONLY
 
 namespace {
+#ifdef CV_BILATERAL_SVE
+// UDOT with byte weights [1,1,1,0] computes the BGR L1 distance (0..765).
+__attribute__((target("+sve"), always_inline))
+static inline void accumulateBilateral(svuint8_t p, svuint8_t ref,
+        const float* color, svfloat32_t spatial,
+        svfloat32_t& sb, svfloat32_t& sg, svfloat32_t& sr, svfloat32_t& sw)
+{
+    const svbool_t all = svptrue_b32();
+    const svuint8_t diff = svabd_u8_x(svptrue_b8(), p, ref);
+    const svuint32_t distance = svdot_u32(svdup_u32(0), diff, svreinterpret_u8_u32(svdup_u32(0x00010101)));
+    const svuint32_t rgb = svreinterpret_u32_u8(p);
+    const svuint32_t b = svand_n_u32_x(all, rgb, 255);
+    const svuint32_t g = svand_n_u32_x(all, svlsr_n_u32_x(all, rgb, 8), 255);
+    const svuint32_t r = svand_n_u32_x(all, svlsr_n_u32_x(all, rgb, 16), 255);
+    const svfloat32_t w = svmul_f32_x(all, spatial, svld1_gather_u32index_f32(all, color, distance));
+    sw = svadd_f32_x(all, sw, w);
+    sb = svmla_f32_x(all, sb, svcvt_f32_u32_x(all, b), w);
+    sg = svmla_f32_x(all, sg, svcvt_f32_u32_x(all, g), w);
+    sr = svmla_f32_x(all, sr, svcvt_f32_u32_x(all, r), w);
+}
+
+__attribute__((target("+sve"), always_inline))
+static inline svuint32_t normalizeBilateral(svfloat32_t sum, svfloat32_t inv)
+{
+    const svbool_t all = svptrue_b32();
+    const svfloat32_t rounded = svrintn_f32_x(all, svmul_f32_x(all, sum, inv));
+    return svmin_n_u32_x(all, svcvt_u32_f32_x(all, rounded), 255);
+}
+
+__attribute__((target("+sve"), always_inline))
+static inline svuint8_t packBilateral(svuint32_t a, svuint32_t b, svuint32_t c, svuint32_t d)
+{
+    const svuint16_t lo = svuzp1_u16(svreinterpret_u16_u32(a), svreinterpret_u16_u32(b));
+    const svuint16_t hi = svuzp1_u16(svreinterpret_u16_u32(c), svreinterpret_u16_u32(d));
+    return svuzp1_u8(svreinterpret_u8_u16(lo), svreinterpret_u8_u16(hi));
+}
+
+__attribute__((target("+sve")))
+static int bilateralRow8uC3SVE(const uchar* src, uchar* dst, int width, int maxk,
+        const int* offsets, const float* space, const float* color)
+{
+    const svbool_t all = svptrue_b32();
+    // For each group read exactly 3*svcntw() bytes. TBL maps byte i to
+    // i - floor(i/4), expanding BGR to BGRx without reading past the row.
+    const svuint8_t idx = svindex_u8(0, 1);
+    const svuint8_t lut = svsub_u8_x(svptrue_b8(), idx, svlsr_n_u8_x(svptrue_b8(), idx, 2));
+    const size_t step = 3*svcntw();
+    const svbool_t active = svwhilelt_b8_u64(0, step);
+    size_t j = 0;
+    for (; j + svcntb() <= (size_t)width; j += svcntb())
+    {
+        const uchar* center = src + 3*j;
+        const svuint8_t ref0 = svtbl_u8(svld1_u8(active, center), lut);
+        const svuint8_t ref1 = svtbl_u8(svld1_u8(active, center + step), lut);
+        const svuint8_t ref2 = svtbl_u8(svld1_u8(active, center + 2*step), lut);
+        const svuint8_t ref3 = svtbl_u8(svld1_u8(active, center + 3*step), lut);
+        const svfloat32_t zero = svdup_f32(0.f);
+        svfloat32_t b0 = zero, g0 = zero, r0 = zero, w0 = zero;
+        svfloat32_t b1 = zero, g1 = zero, r1 = zero, w1 = zero;
+        svfloat32_t b2 = zero, g2 = zero, r2 = zero, w2 = zero;
+        svfloat32_t b3 = zero, g3 = zero, r3 = zero, w3 = zero;
+        // Match the NEON vector loop: preserve neighbour order and use fused products.
+        for (int k = 0; k < maxk; ++k)
+        {
+            const svfloat32_t spatial = svdup_f32(space[k]);
+            const uchar* ptr = center + offsets[k];
+            accumulateBilateral(svtbl_u8(svld1_u8(active, ptr), lut), ref0, color, spatial, b0, g0, r0, w0);
+            accumulateBilateral(svtbl_u8(svld1_u8(active, ptr + step), lut), ref1, color, spatial, b1, g1, r1, w1);
+            accumulateBilateral(svtbl_u8(svld1_u8(active, ptr + 2*step), lut), ref2, color, spatial, b2, g2, r2, w2);
+            accumulateBilateral(svtbl_u8(svld1_u8(active, ptr + 3*step), lut), ref3, color, spatial, b3, g3, r3, w3);
+        }
+        const svfloat32_t one = svdup_f32(1.f);
+        w0 = svdiv_f32_x(all, one, w0);
+        w1 = svdiv_f32_x(all, one, w1);
+        w2 = svdiv_f32_x(all, one, w2);
+        w3 = svdiv_f32_x(all, one, w3);
+        const svuint8_t b = packBilateral(normalizeBilateral(b0, w0), normalizeBilateral(b1, w1),
+                                          normalizeBilateral(b2, w2), normalizeBilateral(b3, w3));
+        const svuint8_t g = packBilateral(normalizeBilateral(g0, w0), normalizeBilateral(g1, w1),
+                                          normalizeBilateral(g2, w2), normalizeBilateral(g3, w3));
+        const svuint8_t r = packBilateral(normalizeBilateral(r0, w0), normalizeBilateral(r1, w1),
+                                          normalizeBilateral(r2, w2), normalizeBilateral(r3, w3));
+        svst3_u8(svptrue_b8(), dst + 3*j, svcreate3_u8(b, g, r));
+    }
+    return (int)j;
+}
+
+#endif
+
 class BilateralFilter_8u_Invoker :
     public ParallelLoopBody
 {
@@ -78,12 +177,30 @@ public:
         CV_INSTRUMENT_REGION();
 
         int i, j, cn = dest->channels(), k;
-        Size size = dest->size();
+#ifdef CV_BILATERAL_SVE
+        static const bool haveSVE = (getauxval(AT_HWCAP) & HWCAP_SVE) != 0;
+        const bool useSVE = cn == 3 && haveSVE && cv::useOptimized();
+#endif
 
         for( i = range.start; i < range.end; i++ )
         {
             const uchar* sptr = temp->ptr(i+radius) + radius*cn;
             uchar* dptr = dest->ptr(i);
+            Size size = dest->size();
+#ifdef CV_BILATERAL_SVE
+            if (useSVE)
+            {
+                // A full SVE block is a multiple of 16 pixels. Keep the NEON
+                // remainder, including its different scalar reduction order.
+                const int done = bilateralRow8uC3SVE(sptr, dptr, size.width, maxk,
+                                                     space_ofs, space_weight, color_weight);
+                size.width -= done;
+                if (!size.width)
+                    continue;
+                sptr += (size_t)done * 3;
+                dptr += (size_t)done * 3;
+            }
+#endif
 
             if( cn == 1 )
             {
@@ -558,6 +675,10 @@ void bilateralFilterInvoker_8u(
 
 
 namespace {
+
+#ifdef CV_BILATERAL_SVE
+#undef CV_BILATERAL_SVE
+#endif
 
 class BilateralFilter_32f_Invoker :
     public ParallelLoopBody
