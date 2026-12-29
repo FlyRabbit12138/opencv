@@ -700,6 +700,15 @@ static void crossCorrImpl( const Mat& img, const Mat& _templ, Mat& corr,
 
             for( int k = 0; k < cn; k++ )
             {
+                Mat dftTempl1(dftTempl, Rect(0, tcn > 1 ? k*dftsize.height : 0,
+                                             dftsize.width, dftsize.height));
+
+#if defined(CV_CPU_DISPATCH_COMPILE_SVE) && CV_TRY_SVE
+                if (parallelTiles && dftsize == Size(360, 360) && src0.size() == dsz &&
+                    src0.step <= UINT_MAX / 7 && cdst.step1() <= UINT_MAX / 7 && CV_CPU_HAS_SUPPORT_SVE &&
+                    opt_SVE::correlate360(src0, k, dftImg, dftTempl1, cdst))
+                    continue;
+#endif
                 Mat src = src0;
                 dftImg = Scalar::all(0);
 
@@ -722,8 +731,6 @@ static void crossCorrImpl( const Mat& img, const Mat& _templ, Mat& corr,
                 else
                     dft( dftImg, dftImg, 0, dsz.height );
 
-                Mat dftTempl1(dftTempl, Rect(0, tcn > 1 ? k*dftsize.height : 0,
-                                             dftsize.width, dftsize.height));
                 mulSpectrums(dftImg, dftTempl1, dftImg, 0, true);
 
                 if (bsz.height == blocksize.height)
