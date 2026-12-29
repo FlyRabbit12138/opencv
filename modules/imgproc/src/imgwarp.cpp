@@ -56,6 +56,7 @@
 #include "imgwarp.hpp"
 #include "warp_affine.simd_declarations.hpp"
 #include "warp_perspective.simd_declarations.hpp"
+#include "remap.simd_declarations.hpp"
 
 using namespace cv;
 
@@ -1777,6 +1778,20 @@ void cv::remap( InputArray _src, OutputArray _dst,
                 setIppErrorStatus();
             }
         }
+    }
+#endif
+
+#if defined(CV_CPU_DISPATCH_COMPILE_SVE) && CV_TRY_SVE
+    // Only absolute float maps can be consumed directly. Keep fixed-point
+    // maps (also used by the warp fallbacks) on the original path.
+    if (!hasRelativeFlag && interpolation == INTER_LINEAR && depth == CV_8U &&
+        src.channels() <= 4 && src.cols >= 2 && src.rows >= 2 && dst.cols >= 64 &&
+        (borderType == BORDER_CONSTANT || borderType == BORDER_REPLICATE) &&
+        src.step <= UINT_MAX / (unsigned)src.rows &&
+        ((map1.type() == CV_32FC1 && map2.type() == CV_32FC1) ||
+         (map1.type() == CV_32FC2 && map2.empty())))
+    {
+        CV_CPU_CALL_SVE_(remapLinear8u, (src, dst, map1, map2, borderType, borderValue));
     }
 #endif
 
