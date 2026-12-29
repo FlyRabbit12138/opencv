@@ -37,6 +37,16 @@ PERF_TEST_P( TestBilateralFilter, BilateralFilter,
     SANITY_CHECK(dst, .01, ERROR_RELATIVE);
 }
 
+typedef TestBaseWithParam<Size> BilateralGraySize;
+
+PERF_TEST_P(BilateralGraySize, BilateralFilter_8UC1_d9, Values(sz1080p, Size(2560, 1440)))
+{
+    Mat src(GetParam(), CV_8UC1), dst(GetParam(), CV_8UC1);
+    declare.in(src, WARMUP_RNG).out(dst).time(20);
+    TEST_CYCLE() bilateralFilter(src, dst, 9, 75, 75);
+    SANITY_CHECK(dst, 1, ERROR_ABSOLUTE);
+}
+
 typedef TestBaseWithParam<Size> BilateralColorSize;
 
 PERF_TEST_P(BilateralColorSize, BilateralFilter_8UC3_d9, Values(sz1080p, Size(2560, 1440)))

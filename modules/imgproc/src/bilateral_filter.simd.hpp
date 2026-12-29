@@ -96,6 +96,58 @@ static inline svuint8_t packBilateral(svuint32_t a, svuint32_t b, svuint32_t c, 
     return svuzp1_u8(svreinterpret_u8_u16(lo), svreinterpret_u8_u16(hi));
 }
 
+static inline void accumulateBilateralGray(const uchar* ptr, svuint32_t ref,
+        const float* color, svfloat32_t spatial, svfloat32_t& sum, svfloat32_t& wsum)
+{
+    const svbool_t all = svptrue_b32();
+    const svuint32_t val = svld1ub_u32(all, ptr);
+    const svuint32_t distance = svabd_u32_x(all, val, ref);
+    const svfloat32_t w = svmul_f32_x(all, spatial, svld1_gather_u32index_f32(all, color, distance));
+    wsum = svadd_f32_x(all, wsum, w);
+    sum = svmla_f32_x(all, sum, svcvt_f32_u32_x(all, val), w);
+}
+
+static inline svuint32_t normalizeBilateralGray(svfloat32_t sum, svfloat32_t wsum)
+{
+    const svbool_t all = svptrue_b32();
+    // The grayscale path divides directly. Multiplying by a reciprocal can change rounding.
+    const svfloat32_t rounded = svrintn_f32_x(all, svdiv_f32_x(all, sum, wsum));
+    return svmin_n_u32_x(all, svcvt_u32_f32_x(all, rounded), 255);
+}
+
+static int bilateralRow8uC1SVE(const uchar* src, uchar* dst, int width, int maxk,
+        const int* offsets, const float* space, const float* color)
+{
+    const svbool_t all = svptrue_b32();
+    const size_t step = svcntw();
+    size_t j = 0;
+    // Four groups of widened pixels fill one byte vector after packing.
+    for (; j + svcntb() <= (size_t)width; j += svcntb())
+    {
+        const uchar* center = src + j;
+        const svuint32_t ref0 = svld1ub_u32(all, center);
+        const svuint32_t ref1 = svld1ub_u32(all, center + step);
+        const svuint32_t ref2 = svld1ub_u32(all, center + 2*step);
+        const svuint32_t ref3 = svld1ub_u32(all, center + 3*step);
+        const svfloat32_t zero = svdup_f32(0.f);
+        svfloat32_t s0 = zero, s1 = zero, s2 = zero, s3 = zero;
+        svfloat32_t w0 = zero, w1 = zero, w2 = zero, w3 = zero;
+        for (int k = 0; k < maxk; ++k)
+        {
+            const svfloat32_t spatial = svdup_f32(space[k]);
+            const uchar* ptr = center + offsets[k];
+            accumulateBilateralGray(ptr, ref0, color, spatial, s0, w0);
+            accumulateBilateralGray(ptr + step, ref1, color, spatial, s1, w1);
+            accumulateBilateralGray(ptr + 2*step, ref2, color, spatial, s2, w2);
+            accumulateBilateralGray(ptr + 3*step, ref3, color, spatial, s3, w3);
+        }
+        const svuint8_t result = packBilateral(normalizeBilateralGray(s0, w0), normalizeBilateralGray(s1, w1),
+                                               normalizeBilateralGray(s2, w2), normalizeBilateralGray(s3, w3));
+        svst1_u8(svptrue_b8(), dst + j, result);
+    }
+    return (int)j;
+}
+
 static int bilateralRow8uC3SVE(const uchar* src, uchar* dst, int width, int maxk,
         const int* offsets, const float* space, const float* color)
 {
@@ -168,18 +220,15 @@ public:
             uchar* dptr = dest->ptr(i);
             Size size = dest->size();
 #if CV_SVE
-            if (cn == 3)
-            {
-                // A full SVE block is a multiple of 16 pixels. Keep the NEON
-                // remainder, including its different scalar reduction order.
-                const int done = bilateralRow8uC3SVE(sptr, dptr, size.width, maxk,
-                                                     space_ofs, space_weight, color_weight);
-                size.width -= done;
-                if (!size.width)
-                    continue;
-                sptr += (size_t)done * 3;
-                dptr += (size_t)done * 3;
-            }
+            // Keep the original NEON and scalar reductions for the remaining pixels.
+            const int done = cn == 1
+                ? bilateralRow8uC1SVE(sptr, dptr, size.width, maxk, space_ofs, space_weight, color_weight)
+                : bilateralRow8uC3SVE(sptr, dptr, size.width, maxk, space_ofs, space_weight, color_weight);
+            size.width -= done;
+            if (!size.width)
+                continue;
+            sptr += (size_t)done * cn;
+            dptr += (size_t)done * cn;
 #endif
 
             if( cn == 1 )

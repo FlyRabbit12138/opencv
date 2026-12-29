@@ -285,6 +285,30 @@ namespace opencv_test { namespace {
         bilateralFilter(_src, _parallel_dst, _d, _sigma_color, _sigma_space);
     }
 
+    TEST(Imgproc_BilateralFilter, gray_8u_d9)
+    {
+        RNG rng(42);
+        const int widths[] = { 1, 3, 4, 7, 8, 9, 15, 16, 17, 31, 32, 33, 47, 48, 49, 63, 64, 65, 257 };
+        for (int width : widths)
+        {
+            SCOPED_TRACE(width);
+            Mat input(23, width + 5, CV_8UC1);
+            rng.fill(input, RNG::UNIFORM, 0, 256);
+            Mat src = input.colRange(2, width + 2);
+            Mat src32f, ref32f, ref;
+            src.convertTo(src32f, CV_32F);
+            bilateralFilter(src32f, ref32f, 9, 75, 75);
+            ref32f.convertTo(ref, CV_8U);
+
+            Mat storage(src.rows, width + 2, CV_8UC1, Scalar(173));
+            Mat dst = storage.colRange(1, width + 1);
+            bilateralFilter(src, dst, 9, 75, 75, BORDER_DEFAULT | BORDER_ISOLATED);
+            EXPECT_LE(cvtest::norm(dst, ref, NORM_INF), 1);
+            EXPECT_EQ(0, countNonZero(storage.col(0) != 173));
+            EXPECT_EQ(0, countNonZero(storage.col(width + 1) != 173));
+        }
+    }
+
     TEST(Imgproc_BilateralFilter, color_8u_d9)
     {
         RNG rng(42);
