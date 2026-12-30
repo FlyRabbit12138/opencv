@@ -101,7 +101,12 @@ void hlineSmooth1N1<uint8_t, ufixedpoint16>(const uint8_t* src, int cn, const uf
 {
     int lencn = len*cn;
     int i = 0;
-#if (CV_SIMD || CV_SIMD_SCALABLE)
+#if CV_SVE
+    const int vl = (int)svcnth();
+    const svbool_t pg = svptrue_b16();
+    for (; i <= lencn - vl; i += vl)
+        svst1_u16(pg, (uint16_t*)dst + i, svlsl_n_u16_x(pg, svld1ub_u16(pg, src + i), 8));
+#elif (CV_SIMD || CV_SIMD_SCALABLE)
     const int VECSZ = VTraits<v_uint16>::vlanes();
     for (; i <= lencn - VECSZ; i += VECSZ)
         v_store((uint16_t*)dst + i, v_shl<8>(vx_load_expand(src + i)));
@@ -240,11 +245,6 @@ void hlineSmooth3N121Impl(const ET* src, int cn, const FT*, int, FT* dst, int le
 template <typename ET, typename FT>
 void hlineSmooth3N121(const ET* src, int cn, const FT*, int, FT* dst, int len, int borderType);
 template <>
-void hlineSmooth3N121<uint8_t, ufixedpoint16>(const uint8_t* src, int cn, const ufixedpoint16* _m, int _n, ufixedpoint16* dst, int len, int borderType)
-{
-    hlineSmooth3N121Impl<uint8_t, ufixedpoint16, v_uint16>(src, cn, _m, _n, dst, len, borderType);
-}
-template <>
 void hlineSmooth3N121<uint16_t, ufixedpoint32>(const uint16_t* src, int cn, const ufixedpoint32* _m, int _n, ufixedpoint32* dst, int len, int borderType)
 {
     hlineSmooth3N121Impl<uint16_t, ufixedpoint32, v_uint32>(src, cn, _m, _n, dst, len, borderType);
@@ -292,6 +292,53 @@ void hlineSmooth3Naba(const ET* src, int cn, const FT* m, int, FT* dst, int len,
         }
     }
 }
+#if CV_SVE
+// The 3- and 5-tap horizontal filters have already handled the left border.
+// src points at the center of the first interior window.
+template<int radius>
+static inline void hlineSmallSVE(const uint8_t* src, int cn, const ufixedpoint16* m,
+                                 ufixedpoint16* dst, int count)
+{
+    const uint16_t center = m[radius].raw(), nearWeight = m[radius - 1].raw();
+    const uint16_t outer = m[0].raw();
+    for (unsigned i = 0; i < (unsigned)count; i += (unsigned)svcnth())
+    {
+        const svbool_t pg = svwhilelt_b16_u32(i, (unsigned)count);
+        const uint8_t* p = src + i;
+        auto pair = [&](int d) {
+            return svadd_u16_x(pg, svld1ub_u16(pg, p - d), svld1ub_u16(pg, p + d));
+        };
+        svuint16_t sum = svmul_n_u16_x(pg, svld1ub_u16(pg, p), center);
+        sum = svmla_n_u16_x(pg, sum, pair(cn), nearWeight);
+        if (radius == 2)
+            sum = svmla_n_u16_x(pg, sum, pair(2 * cn), outer);
+        svst1_u16(pg, (uint16_t*)dst + i, sum);
+    }
+}
+
+template<int radius>
+static inline void vlineSmallSVE(const ufixedpoint16* const* src, const ufixedpoint16* m,
+                                 uint8_t* dst, int len)
+{
+    const uint16_t* rows[2 * radius + 1];
+    for (int k = 0; k <= 2 * radius; ++k)
+        rows[k] = (const uint16_t*)src[k];
+    const uint32_t center = m[radius].raw(), nearWeight = m[radius - 1].raw();
+    const uint32_t outer = m[0].raw();
+    for (unsigned i = 0; i < (unsigned)len; i += (unsigned)svcntw())
+    {
+        const svbool_t pg = svwhilelt_b32_u32(i, (unsigned)len);
+        auto tap = [&](int k) { return svld1uh_u32(pg, rows[k] + i); };
+        auto pair = [&](int d) { return svadd_u32_x(pg, tap(radius - d), tap(radius + d)); };
+        svuint32_t sum = svmla_n_u32_x(pg, svdup_u32(1u << 15), tap(radius), center);
+        sum = svmla_n_u32_x(pg, sum, pair(1), nearWeight);
+        if (radius == 2)
+            sum = svmla_n_u32_x(pg, sum, pair(2), outer);
+        svst1b_u32(pg, dst + i, svlsr_n_u32_x(pg, sum, 16));
+    }
+}
+#endif
+
 template <>
 void hlineSmooth3Naba<uint8_t, ufixedpoint16>(const uint8_t* src, int cn, const ufixedpoint16* m, int, ufixedpoint16* dst, int len, int borderType)
 {
@@ -318,7 +365,12 @@ void hlineSmooth3Naba<uint8_t, ufixedpoint16>(const uint8_t* src, int cn, const 
 
         src += cn; dst += cn;
         int i = cn, lencn = (len - 1)*cn;
-#if (CV_SIMD || CV_SIMD_SCALABLE)
+#if CV_SVE
+        hlineSmallSVE<1>(src, cn, m, dst, lencn - i);
+        src += lencn - i;
+        dst += lencn - i;
+        i = lencn;
+#elif (CV_SIMD || CV_SIMD_SCALABLE)
         const uint16_t* _m = (const uint16_t*)m;
         const int VECSZ = VTraits<v_uint16>::vlanes();
         v_uint16 v_mul0 = vx_setall_u16(_m[0]);
@@ -342,6 +394,15 @@ void hlineSmooth3Naba<uint8_t, ufixedpoint16>(const uint8_t* src, int cn, const 
                 dst[k] = m[0] * src[k - cn] + m[1] * src[k];
         }
     }
+}
+template <>
+void hlineSmooth3N121<uint8_t, ufixedpoint16>(const uint8_t* src, int cn, const ufixedpoint16* _m, int _n, ufixedpoint16* dst, int len, int borderType)
+{
+#if CV_SVE
+    hlineSmooth3Naba(src, cn, _m, _n, dst, len, borderType);
+#else
+    hlineSmooth3N121Impl<uint8_t, ufixedpoint16, v_uint16>(src, cn, _m, _n, dst, len, borderType);
+#endif
 }
 template <typename ET, typename FT>
 void hlineSmooth5N(const ET* src, int cn, const FT* m, int, FT* dst, int len, int borderType)
@@ -641,8 +702,9 @@ void hlineSmooth5N14641(const ET* src, int cn, const FT*, int, FT* dst, int len,
     }
 }
 template <>
-void hlineSmooth5N14641<uint8_t, ufixedpoint16>(const uint8_t* src, int cn, const ufixedpoint16*, int, ufixedpoint16* dst, int len, int borderType)
+void hlineSmooth5N14641<uint8_t, ufixedpoint16>(const uint8_t* src, int cn, const ufixedpoint16* m, int, ufixedpoint16* dst, int len, int borderType)
 {
+    CV_UNUSED(m);
     if (len == 1)
     {
         if (borderType == BORDER_CONSTANT)
@@ -719,7 +781,12 @@ void hlineSmooth5N14641<uint8_t, ufixedpoint16>(const uint8_t* src, int cn, cons
 
         src += 2 * cn; dst += 2 * cn;
         int i = 2 * cn, lencn = (len - 2)*cn;
-#if (CV_SIMD || CV_SIMD_SCALABLE)
+#if CV_SVE
+        hlineSmallSVE<2>(src, cn, m, dst, lencn - i);
+        src += lencn - i;
+        dst += lencn - i;
+        i = lencn;
+#elif (CV_SIMD || CV_SIMD_SCALABLE)
         const int VECSZ = VTraits<v_uint16>::vlanes();
         v_uint16 v_6 = vx_setall_u16(6);
         for (; i <= lencn - VECSZ; i += VECSZ, src += VECSZ, dst += VECSZ)
@@ -917,7 +984,12 @@ void hlineSmooth5Nabcba<uint8_t, ufixedpoint16>(const uint8_t* src, int cn, cons
 
         src += 2 * cn; dst += 2 * cn;
         int i = 2 * cn, lencn = (len - 2)*cn;
-#if (CV_SIMD || CV_SIMD_SCALABLE)
+#if CV_SVE
+        hlineSmallSVE<2>(src, cn, m, dst, lencn - i);
+        src += lencn - i;
+        dst += lencn - i;
+        i = lencn;
+#elif (CV_SIMD || CV_SIMD_SCALABLE)
         const uint16_t* _m = (const uint16_t*)m;
         const int VECSZ = VTraits<v_uint16>::vlanes();
         v_uint16 v_mul0 = vx_setall_u16(_m[0]);
@@ -1154,7 +1226,68 @@ void hlineSmoothONa_yzy_a<uint8_t, ufixedpoint16>(const uint8_t* src, int cn, co
     }
     i *= cn;
     int lencn = (len - post_shift + 1)*cn;
-#if (CV_SIMD || CV_SIMD_SCALABLE)
+#if CV_SVE
+    // Q8 coefficients sum to 256, so even an all-white row fits in u16.
+    // Work in channel elements and share each coefficient across vectors.
+    const int vl = (int)svcnth();
+    const svbool_t pg = svptrue_b16();
+    for (; i <= lencn - 6 * vl; i += 6 * vl, src += 6 * vl, dst += 6 * vl)
+    {
+        const uint8_t* mid = src + pre_shift * cn;
+        const svuint16_t centerWeight = svdup_u16(m[pre_shift].raw());
+        auto init = [&](int offset) {
+            return svmul_u16_x(pg, svld1ub_u16(pg, mid + offset), centerWeight);
+        };
+        svuint16_t a0 = init(0);
+        svuint16_t a1 = init(vl);
+        svuint16_t a2 = init(2 * vl);
+        svuint16_t a3 = init(3 * vl);
+        svuint16_t a4 = init(4 * vl);
+        svuint16_t a5 = init(5 * vl);
+        for (int k = 0; k < pre_shift; ++k)
+        {
+            const uint8_t* left = src + k * cn;
+            const uint8_t* right = src + (n - 1 - k) * cn;
+            const svuint16_t weight = svdup_u16(m[k].raw());
+            auto accumulate = [&](svuint16_t acc, int offset) {
+                svuint16_t pair = svadd_u16_x(pg, svld1ub_u16(pg, left + offset),
+                                                svld1ub_u16(pg, right + offset));
+                return svmla_u16_x(pg, acc, pair, weight);
+            };
+            a0 = accumulate(a0, 0);
+            a1 = accumulate(a1, vl);
+            a2 = accumulate(a2, 2 * vl);
+            a3 = accumulate(a3, 3 * vl);
+            a4 = accumulate(a4, 4 * vl);
+            a5 = accumulate(a5, 5 * vl);
+        }
+        svst1_u16(pg, (uint16_t*)dst, a0);
+        svst1_u16(pg, (uint16_t*)dst + vl, a1);
+        svst1_u16(pg, (uint16_t*)dst + 2 * vl, a2);
+        svst1_u16(pg, (uint16_t*)dst + 3 * vl, a3);
+        svst1_u16(pg, (uint16_t*)dst + 4 * vl, a4);
+        svst1_u16(pg, (uint16_t*)dst + 5 * vl, a5);
+    }
+    while (i < lencn)
+    {
+        const svbool_t tail = svwhilelt_b16_s32(i, lencn);
+        const uint8_t* mid = src + pre_shift * cn;
+        svuint16_t acc = svmul_n_u16_x(tail, svld1ub_u16(tail, mid), m[pre_shift].raw());
+        for (int k = 0; k < pre_shift; ++k)
+        {
+            const uint8_t* left = src + k * cn;
+            const uint8_t* right = src + (n - 1 - k) * cn;
+            const svuint16_t weight = svdup_u16(m[k].raw());
+            svuint16_t pair = svadd_u16_x(tail, svld1ub_u16(tail, left), svld1ub_u16(tail, right));
+            acc = svmla_u16_x(tail, acc, pair, weight);
+        }
+        svst1_u16(tail, (uint16_t*)dst, acc);
+        const int step = std::min(vl, lencn - i);
+        i += step;
+        src += step;
+        dst += step;
+    }
+#elif (CV_SIMD || CV_SIMD_SCALABLE)
     const int VECSZ = VTraits<v_uint16>::vlanes();
     for (; i <= lencn - VECSZ; i += VECSZ, src += VECSZ, dst += VECSZ)
     {
@@ -1297,7 +1430,15 @@ void vlineSmooth1N1<uint8_t, ufixedpoint16>(const ufixedpoint16* const * src, co
 {
     const ufixedpoint16* src0 = src[0];
     int i = 0;
-#if (CV_SIMD || CV_SIMD_SCALABLE)
+#if CV_SVE
+    const int vl = (int)svcnth();
+    const svbool_t pg = svptrue_b16();
+    for (; i <= len - vl; i += vl)
+    {
+        svuint16_t val = svld1_u16(pg, (const uint16_t*)src0 + i);
+        svst1b_u16(pg, dst + i, svlsr_n_u16_x(pg, svadd_n_u16_x(pg, val, 128), 8));
+    }
+#elif (CV_SIMD || CV_SIMD_SCALABLE)
     const int VECSZ = VTraits<v_uint16>::vlanes();
     for (; i <= len - VECSZ; i += VECSZ)
         v_rshr_pack_store<8>(dst + i, vx_load((uint16_t*)(src0 + i)));
@@ -1314,6 +1455,11 @@ void vlineSmooth3N(const FT* const * src, const FT* m, int, ET* dst, int len)
 template <>
 void vlineSmooth3N<uint8_t, ufixedpoint16>(const ufixedpoint16* const * src, const ufixedpoint16* m, int, uint8_t* dst, int len)
 {
+#if CV_SVE
+    // A truncated kernel at a constant border need not be symmetric.
+    if (m[0] == m[2])
+        return vlineSmallSVE<1>(src, m, dst, len);
+#endif
     int i = 0;
 #if (CV_SIMD || CV_SIMD_SCALABLE)
     const v_int16 v_128 = v_reinterpret_as_s16(vx_setall_u16((uint16_t)1 << 15));
@@ -1400,8 +1546,12 @@ void vlineSmooth3N121(const FT* const * src, const FT*, int, ET* dst, int len)
         dst[i] = (FT::WT(src[0][i]) >> 2) + (FT::WT(src[2][i]) >> 2) + (FT::WT(src[1][i]) >> 1);
 }
 template <>
-void vlineSmooth3N121<uint8_t, ufixedpoint16>(const ufixedpoint16* const * src, const ufixedpoint16*, int, uint8_t* dst, int len)
+void vlineSmooth3N121<uint8_t, ufixedpoint16>(const ufixedpoint16* const * src, const ufixedpoint16* m, int, uint8_t* dst, int len)
 {
+#if CV_SVE
+    return vlineSmallSVE<1>(src, m, dst, len);
+#else
+    CV_UNUSED(m);
     int i = 0;
 #if (CV_SIMD || CV_SIMD_SCALABLE)
     const int VECSZ = VTraits<v_uint16>::vlanes();
@@ -1420,6 +1570,7 @@ void vlineSmooth3N121<uint8_t, ufixedpoint16>(const ufixedpoint16* const * src, 
 #endif
     for (; i < len; i++)
         dst[i] = (((uint32_t)(((uint16_t*)(src[0]))[i]) + (uint32_t)(((uint16_t*)(src[2]))[i]) + ((uint32_t)(((uint16_t*)(src[1]))[i]) << 1)) + (1 << 9)) >> 10;
+#endif
 }
 template <>
 void vlineSmooth3N121<uint16_t, ufixedpoint32>(const ufixedpoint32* const * src, const ufixedpoint32*, int, uint16_t* dst, int len)
@@ -1452,6 +1603,11 @@ void vlineSmooth5N(const FT* const * src, const FT* m, int, ET* dst, int len)
 template <>
 void vlineSmooth5N<uint8_t, ufixedpoint16>(const ufixedpoint16* const * src, const ufixedpoint16* m, int, uint8_t* dst, int len)
 {
+#if CV_SVE
+    // A truncated kernel at a constant border need not be symmetric.
+    if (m[0] == m[4] && m[1] == m[3])
+        return vlineSmallSVE<2>(src, m, dst, len);
+#endif
     int i = 0;
 #if (CV_SIMD || CV_SIMD_SCALABLE)
     const int VECSZ = VTraits<v_uint16>::vlanes();
@@ -1559,8 +1715,12 @@ void vlineSmooth5N14641(const FT* const * src, const FT*, int, ET* dst, int len)
         dst[i] = (FT::WT(src[2][i])*(uint8_t)6 + ((FT::WT(src[1][i]) + FT::WT(src[3][i]))<<2) + FT::WT(src[0][i]) + FT::WT(src[4][i])) >> 4;
 }
 template <>
-void vlineSmooth5N14641<uint8_t, ufixedpoint16>(const ufixedpoint16* const * src, const ufixedpoint16*, int, uint8_t* dst, int len)
+void vlineSmooth5N14641<uint8_t, ufixedpoint16>(const ufixedpoint16* const * src, const ufixedpoint16* m, int, uint8_t* dst, int len)
 {
+#if CV_SVE
+    return vlineSmallSVE<2>(src, m, dst, len);
+#else
+    CV_UNUSED(m);
     int i = 0;
 #if (CV_SIMD || CV_SIMD_SCALABLE)
     v_uint32 v_6 = vx_setall_u32(6);
@@ -1591,6 +1751,7 @@ void vlineSmooth5N14641<uint8_t, ufixedpoint16>(const ufixedpoint16* const * src
         dst[i] = ((uint32_t)(((uint16_t*)(src[2]))[i]) * 6 +
                   (((uint32_t)(((uint16_t*)(src[1]))[i]) + (uint32_t)(((uint16_t*)(src[3]))[i])) << 2) +
                   (uint32_t)(((uint16_t*)(src[0]))[i]) + (uint32_t)(((uint16_t*)(src[4]))[i]) + (1 << 11)) >> 12;
+#endif
 }
 template <>
 void vlineSmooth5N14641<uint16_t, ufixedpoint32>(const ufixedpoint32* const * src, const ufixedpoint32*, int, uint16_t* dst, int len)
@@ -1782,7 +1943,73 @@ template <>
 void vlineSmoothONa_yzy_a<uint8_t, ufixedpoint16>(const ufixedpoint16* const * src, const ufixedpoint16* m, int n, uint8_t* dst, int len)
 {
     int i = 0;
-#if (CV_SIMD || CV_SIMD_SCALABLE)
+#if CV_SVE
+    // Widen each Q8 row before summing the pair (up to 130560).
+    // Include the Q16 rounding bias once in the center term.
+    const int center = n / 2;
+    const int vl = (int)svcntw();
+    const svbool_t pg = svptrue_b32();
+    for (; i <= len - 8 * vl; i += 8 * vl)
+    {
+        const uint16_t* mid = (const uint16_t*)src[center] + i;
+        const svuint32_t centerWeight = svdup_u32(m[center].raw());
+        auto init = [&](int offset) {
+            return svmla_u32_x(pg, svdup_u32(1u << 15), svld1uh_u32(pg, mid + offset), centerWeight);
+        };
+        svuint32_t a0 = init(0);
+        svuint32_t a1 = init(vl);
+        svuint32_t a2 = init(2 * vl);
+        svuint32_t a3 = init(3 * vl);
+        svuint32_t a4 = init(4 * vl);
+        svuint32_t a5 = init(5 * vl);
+        svuint32_t a6 = init(6 * vl);
+        svuint32_t a7 = init(7 * vl);
+        for (int k = 0; k < center; ++k)
+        {
+            const uint16_t* left = (const uint16_t*)src[k] + i;
+            const uint16_t* right = (const uint16_t*)src[n - 1 - k] + i;
+            const svuint32_t weight = svdup_u32(m[k].raw());
+            auto accumulate = [&](svuint32_t acc, int offset) {
+                svuint32_t pair = svadd_u32_x(pg, svld1uh_u32(pg, left + offset),
+                                                svld1uh_u32(pg, right + offset));
+                return svmla_u32_x(pg, acc, pair, weight);
+            };
+            a0 = accumulate(a0, 0);
+            a1 = accumulate(a1, vl);
+            a2 = accumulate(a2, 2 * vl);
+            a3 = accumulate(a3, 3 * vl);
+            a4 = accumulate(a4, 4 * vl);
+            a5 = accumulate(a5, 5 * vl);
+            a6 = accumulate(a6, 6 * vl);
+            a7 = accumulate(a7, 7 * vl);
+        }
+        svst1b_u32(pg, dst + i, svlsr_n_u32_x(pg, a0, 16));
+        svst1b_u32(pg, dst + i + vl, svlsr_n_u32_x(pg, a1, 16));
+        svst1b_u32(pg, dst + i + 2 * vl, svlsr_n_u32_x(pg, a2, 16));
+        svst1b_u32(pg, dst + i + 3 * vl, svlsr_n_u32_x(pg, a3, 16));
+        svst1b_u32(pg, dst + i + 4 * vl, svlsr_n_u32_x(pg, a4, 16));
+        svst1b_u32(pg, dst + i + 5 * vl, svlsr_n_u32_x(pg, a5, 16));
+        svst1b_u32(pg, dst + i + 6 * vl, svlsr_n_u32_x(pg, a6, 16));
+        svst1b_u32(pg, dst + i + 7 * vl, svlsr_n_u32_x(pg, a7, 16));
+    }
+    while (i < len)
+    {
+        const svbool_t tail = svwhilelt_b32_s32(i, len);
+        const uint16_t* mid = (const uint16_t*)src[center] + i;
+        svuint32_t acc = svmla_n_u32_x(tail, svdup_u32(1u << 15), svld1uh_u32(tail, mid), m[center].raw());
+        for (int k = 0; k < center; ++k)
+        {
+            const uint16_t* left = (const uint16_t*)src[k] + i;
+            const uint16_t* right = (const uint16_t*)src[n - 1 - k] + i;
+            const svuint32_t weight = svdup_u32(m[k].raw());
+            svuint32_t pair = svadd_u32_x(tail, svld1uh_u32(tail, left), svld1uh_u32(tail, right));
+            acc = svmla_u32_x(tail, acc, pair, weight);
+        }
+        svst1b_u32(tail, dst + i, svlsr_n_u32_x(tail, acc, 16));
+        const int step = std::min(vl, len - i);
+        i += step;
+    }
+#elif (CV_SIMD || CV_SIMD_SCALABLE)
     int pre_shift = n / 2;
     const v_int16 v_128 = v_reinterpret_as_s16(vx_setall_u16((uint16_t)1 << 15));
     v_int32 v_128_4 = vx_setall_s32(128 << 16);

@@ -143,6 +143,31 @@ namespace opencv_test { namespace {
         }
     }
 
+TEST(GaussianBlur_Bitexact, symmetricOddKernels)
+{
+    // Q8 reference coefficients, including non-default sigma and unequal axes.
+    const vector<int64_t> k3 = {81, 94, 81};
+    const vector<int64_t> k5 = {36, 58, 68, 58, 36};
+    const vector<int64_t> k7 = {8, 28, 56, 72, 56, 28, 8};
+    const vector<int64_t> k11 = {2, 7, 17, 31, 45, 52, 45, 31, 17, 7, 2};
+    const vector<int64_t> k15 = {1, 3, 6, 12, 20, 30, 36, 40, 36, 30, 20, 12, 6, 3, 1};
+    const vector<int64_t> k17 = {1, 2, 4, 8, 13, 21, 28, 33, 36, 33, 28, 21, 13, 8, 4, 2, 1};
+    for (int cn = 1; cn <= 5; ++cn)
+    {
+        const int type = CV_8UC(cn);
+        const Size size(131, 39);
+        const testmode modes[] = {
+            {type, size, Size(3, 5), 1.8, 1.8, k3, k5},
+            {type, size, Size(5, 3), 1.8, 1.8, k5, k3},
+            {type, size, Size(7, 11), 0, 0, k7, k11},
+            {type, size, Size(15, 15), 0, 0, k15, k15},
+            {type, size, Size(17, 7), 0, 0, k17, k7}
+        };
+        for (const testmode& mode : modes)
+            checkMode<fixedShiftU8>(mode);
+    }
+}
+
 TEST(GaussianBlur_Bitexact, Linear8U)
 {
     testmode modes[] = {

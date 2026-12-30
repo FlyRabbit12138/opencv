@@ -49,6 +49,21 @@ typedef tuple<Size, MatType, BorderType, int> Size_MatType_BorderType_ksize_t;
 typedef perf::TestBaseWithParam<Size_MatType_BorderType_ksize_t> Size_MatType_BorderType_ksize;
 
 
+typedef perf::TestBaseWithParam<tuple<Size, MatType, Size> > GaussianBlurParams;
+
+PERF_TEST_P(GaussianBlurParams, gaussianBlurOddKernels,
+            testing::Combine(testing::Values(Size(1920, 1080), Size(2560, 1440)),
+                             testing::Values(CV_8UC1, CV_8UC2, CV_8UC3, CV_8UC4, CV_8UC(5)),
+                             testing::Values(Size(7, 7), Size(11, 5), Size(15, 15), Size(31, 31))))
+{
+    const Size size = get<0>(GetParam());
+    const Size kernel = get<2>(GetParam());
+    Mat src(size, get<1>(GetParam())), dst(size, src.type());
+    declare.in(src, WARMUP_RNG).out(dst);
+    TEST_CYCLE() GaussianBlur(src, dst, kernel, 0);
+    SANITY_CHECK(dst, 0);
+}
+
 PERF_TEST_P(Size_MatType_BorderType3x3, gaussianBlur3x3,
             testing::Combine(
                 testing::Values(szODD, szQVGA, szVGA, sz720p),
