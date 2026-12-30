@@ -65,6 +65,12 @@ bool ocl_sepFilter2D_BitExact(
 );
 #endif
 
+#if defined(CV_CPU_DISPATCH_COMPILE_SVE) && CV_TRY_SVE
+namespace opt_SVE {
+int filterRow8u(const uchar** src, uchar* dst, int width, const float* coeffs, int nz, float delta);
+}
+#endif
+
 void preprocess2DKernel(const Mat& kernel, std::vector<Point>& coords, std::vector<uchar>& coeffs);
 
 }  // namespace

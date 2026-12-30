@@ -10,6 +10,26 @@ CV_ENUM(BorderMode, BORDER_CONSTANT, BORDER_REPLICATE, BORDER_REFLECT_101)
 typedef TestBaseWithParam< tuple<Size, int, BorderMode> > TestFilter2d;
 typedef TestBaseWithParam< tuple<string, int> > Image_KernelSize;
 
+typedef TestBaseWithParam<tuple<Size, int> > Filter2d_8u;
+
+PERF_TEST_P(Filter2d_8u, sparseSharpen8u,
+            Combine(Values(sz1080p, Size(2560, 1440)), Values(1, 2, 3, 4, 5)))
+{
+    const Size sz = get<0>(GetParam());
+    const int type = CV_MAKETYPE(CV_8U, get<1>(GetParam()));
+    Mat src(sz, type), dst(sz, type);
+    Mat kernel = (Mat_<float>(5, 5) <<
+        0,  0, -1,  0,  0,
+        0, -1, -2, -1,  0,
+       -1, -2, 17, -2, -1,
+        0, -1, -2, -1,  0,
+        0,  0, -1,  0,  0);
+    kernel /= 5.f;
+    declare.in(src.reshape(1), WARMUP_RNG).out(dst);
+    TEST_CYCLE() cv::filter2D(src, dst, -1, kernel);
+    SANITY_CHECK(dst.reshape(1));
+}
+
 PERF_TEST_P( TestFilter2d, Filter2d,
              Combine(
                 Values( Size(320, 240), sz1080p ),

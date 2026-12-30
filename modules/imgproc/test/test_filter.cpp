@@ -1865,6 +1865,48 @@ void CV_IntegralTest::prepare_to_validation( int /*test_case_idx*/ )
 TEST(Imgproc_Erode, accuracy) { CV_ErodeTest test; test.safe_run(); }
 TEST(Imgproc_Dilate, accuracy) { CV_DilateTest test; test.safe_run(); }
 TEST(Imgproc_MorphologyEx, accuracy) { CV_MorphExTest test; test.safe_run(); }
+TEST(Imgproc_Filter2D, sparseSharpen8u)
+{
+    Mat kernel = (Mat_<float>(5, 5) <<
+        0,  0, -1,  0,  0,
+        0, -1, -2, -1,  0,
+       -1, -2, 17, -2, -1,
+        0, -1, -2, -1,  0,
+        0,  0, -1,  0,  0);
+    kernel /= 5.f;
+    const int channels[] = {1, 2, 3, 4, 5, 17, CV_CN_MAX};
+    const int widths[] = {1, 7, 8, 15, 16, 31, 32, 33, 63, 64, 65, 129};
+    RNG rng(42);
+    for (int cn : channels)
+        for (int w : widths)
+        {
+            const int type = CV_MAKETYPE(CV_8U, cn);
+            Mat src(9, w + 4, type), dst(9, w + 4, type);
+            rng.fill(src.reshape(1), RNG::UNIFORM, 0, 256);
+            dst.reshape(1).setTo(123);
+            Mat ref = dst.clone();
+            Rect roi(1, 0, w, 9);
+            Mat input = src(roi), output = dst(roi);
+            cv::filter2D(input, output, -1, kernel, Point(-1, -1), 0, BORDER_REPLICATE | BORDER_ISOLATED);
+            for (int y = 0; y < input.rows; ++y)
+                for (int x = 0; x < w * cn; ++x)
+                {
+                    int sum = 0;
+                    for (int j = 0; j < 5; ++j)
+                    {
+                        int sy = borderInterpolate(y + j - 2, input.rows, BORDER_REPLICATE);
+                        for (int i = 0; i < 5; ++i)
+                        {
+                            int sx = borderInterpolate(x / cn + i - 2, w, BORDER_REPLICATE);
+                            sum += cvRound(kernel.at<float>(j, i) * 5) * input.ptr(sy)[sx * cn + x % cn];
+                        }
+                    }
+                    ref.ptr(y)[x + cn] = saturate_cast<uchar>(sum / 5.0);
+                }
+            EXPECT_EQ(0, cv::norm(ref, dst, NORM_INF)) << "cn=" << cn << ", width=" << w;
+        }
+}
+
 TEST(Imgproc_Filter2D, accuracy) { CV_FilterTest test; test.safe_run(); }
 TEST(Imgproc_Sobel, accuracy) { CV_SobelTest test; test.safe_run(); }
 TEST(Imgproc_SpatialGradient, accuracy) { CV_SpatialGradientTest test; test.safe_run(); }

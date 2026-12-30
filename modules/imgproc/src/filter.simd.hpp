@@ -2145,6 +2145,9 @@ struct SymmColumnSmallVec_32f
 
 struct FilterVec_8u
 {
+#if defined(CV_CPU_BASELINE_MODE) && defined(CV_CPU_DISPATCH_COMPILE_SVE) && CV_TRY_SVE
+    bool useSVE = CV_CPU_HAS_SUPPORT_SVE;
+#endif
     FilterVec_8u() { delta = 0; _nz = 0; }
     FilterVec_8u(const Mat& _kernel, int _bits, double _delta)
     {
@@ -2163,6 +2166,13 @@ struct FilterVec_8u
         CV_DbgAssert(_nz > 0);
         const float* kf = (const float*)&coeffs[0];
         int i = 0, k, nz = _nz;
+
+#if defined(CV_CPU_BASELINE_MODE) && defined(CV_CPU_DISPATCH_COMPILE_SVE) && CV_TRY_SVE
+        if (useSVE && width >= 32)
+            i = opt_SVE::filterRow8u(src, dst, width, kf, nz, delta);
+        if (i == width)
+            return i;
+#endif
 
         v_float32 d4 = vx_setall_f32(delta);
         v_float32 f0 = vx_setall_f32(kf[0]);
